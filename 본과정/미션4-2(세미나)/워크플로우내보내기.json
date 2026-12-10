@@ -1,0 +1,450 @@
+{
+  "name": "미션4-2 뉴스 요약 자동화 (ZDNet → Gemini → 노션)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      },
+      "name": "매일 09시 실행",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "매일 09시 실행"
+    },
+    {
+      "parameters": {},
+      "name": "수동 실행 (시험용)",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        480
+      ],
+      "id": "수동 실행 (시험용)"
+    },
+    {
+      "parameters": {
+        "resource": "databasePage",
+        "operation": "getAll",
+        "databaseId": {
+          "__rl": true,
+          "value": "<노션 DB ID - 가림>",
+          "mode": "id"
+        },
+        "limit": 100,
+        "simple": false,
+        "options": {}
+      },
+      "name": "기존 기사 조회",
+      "type": "n8n-nodes-base.notion",
+      "typeVersion": 2.2,
+      "position": [
+        220,
+        300
+      ],
+      "id": "기존 기사 조회",
+      "credentials": {
+        "notionApi": {
+          "id": "<자격증명 ID - 가림>",
+          "name": "노션 뉴스요약봇"
+        }
+      },
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "url": "https://feeds.feedburner.com/zdkorea",
+        "options": {}
+      },
+      "name": "RSS 수집 (ZDNet Korea)",
+      "type": "n8n-nodes-base.rssFeedRead",
+      "typeVersion": 1.2,
+      "position": [
+        460,
+        280
+      ],
+      "id": "RSS 수집 (ZDNet Korea)",
+      "alwaysOutputData": true,
+      "executeOnce": true,
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// [3] 주제 필터링 + 중복 제외 + 1건 선택\n// 주제: AI. ZDNet 기사 카테고리 태그에 'AI'가 있거나, 제목에 아래 키워드가 있으면 통과\nconst KEYWORDS = ['AI', '인공지능', '생성형', 'LLM', '챗GPT', 'ChatGPT', '오픈AI', 'OpenAI',\n  '클로드', 'Claude', '제미나이', 'Gemini', '에이전트', '딥러닝', '머신러닝'];\n\n// 노션에 이미 저장된 기사의 중복키(GUID) 목록\nconst saved = new Set(\n  $('기존 기사 조회').all()\n    .map(i => i.json.properties?.['중복키']?.rich_text?.[0]?.plain_text)\n    .filter(Boolean)\n);\n\nconst news = $input.all().map(i => i.json).filter(n => n.title);\nconst isTopic = n =>\n  (n.categories || []).some(c => String(c).trim().toUpperCase() === 'AI') ||\n  KEYWORDS.some(k => n.title.includes(k));\n\nconst candidates = news\n  .filter(isTopic)\n  .filter(n => !saved.has(n.guid || n.link))\n  .sort((a, b) => new Date(b.isoDate) - new Date(a.isoDate));\n\nif (candidates.length === 0) {\n  return [{ json: {\n    선택: false,\n    사유: news.length ? '주제에 맞는 새 기사 없음(모두 저장됨 또는 해당 없음)' : 'RSS에서 기사를 받지 못함',\n    수집건수: news.length,\n  } }];\n}\n\nconst n = candidates[0];  // 가장 최신 1건\nconst 본문 = (n.contentSnippet || n.content || '')\n  .replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, 3000);\n\nconst 프롬프트 = `나는 매일 아침 이 요약을 직접 읽는다.\n다음 기술 뉴스를 한국어로, 3줄 이내로 요약하라.\n\n줄마다 담을 내용:\n1줄: 누가, 무엇을, 언제\n2줄: 어떻게, 왜, 숫자\n3줄: 기사가 직접 말한 의미, 앞으로의 계획이나 전망\n\n지킬 것:\n- 기사에 없는 항목은 빼고 쓴다.\n- 기사에 없는 말은 절대 지어내지 않는다.\n- 나·사회·나라에 미치는 영향은 쓰지 않는다.\n- 어려운 약어는 쓰지 않는다. 꼭 필요하면 우리말로 풀어 쓴다.\n- 단, AI·GUI처럼 널리 쓰는 쉬운 용어는 그대로 쓴다.\n\n[기계용 형식]\nsentiment는 기사 내용이 긍정적인지 부정적인지: \"긍정\", \"부정\", \"중립\" 중 하나.\n아래 JSON 형식만 출력한다.\n{\"summary\": [\"1줄\", \"2줄\", \"3줄\"], \"sentiment\": \"중립\"}\n\n제목: ${n.title}\n본문: ${본문}`;\n\nreturn [{ json: {\n  선택: true,\n  제목: n.title,\n  링크: n.link,\n  발행일시: n.isoDate,\n  중복키: n.guid || n.link,\n  본문,\n  프롬프트,\n  후보수: candidates.length,\n  수집건수: news.length,\n} }];\n"
+      },
+      "name": "주제 필터·1건 선택",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        260
+      ],
+      "id": "주제 필터·1건 선택"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.선택 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "name": "새 기사 있음?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        920,
+        260
+      ],
+      "id": "새 기사 있음?"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ contents: [{ parts: [{ text: $json.프롬프트 }] }], generationConfig: { responseMimeType: 'application/json', temperature: 0.2 } }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "name": "AI 3줄 요약 (Gemini)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1160,
+        160
+      ],
+      "id": "AI 3줄 요약 (Gemini)",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "<자격증명 ID - 가림>",
+          "name": "Gemini API 키"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// [5] AI 응답 정리: 3줄 이내로 맞추고 감성 태그 확인\nconst r = $input.first().json;\nconst text = (r.candidates?.[0]?.content?.parts || []).map(p => p.text || '').join('');\nlet out;\ntry {\n  out = JSON.parse(text);\n} catch (e) {\n  throw new Error('AI 응답을 JSON으로 읽을 수 없음: ' + text.slice(0, 200));\n}\nconst lines = (out.summary || []).map(s => String(s).trim()).filter(Boolean).slice(0, 3);\nif (lines.length === 0) throw new Error('AI 요약이 비어 있음');\nconst 감성 = ['긍정', '부정', '중립'].includes(out.sentiment) ? out.sentiment : '중립';\n\nconst a = $('주제 필터·1건 선택').first().json;\nreturn [{ json: {\n  제목: a.제목,\n  링크: a.링크,\n  발행일시: a.발행일시,\n  중복키: a.중복키,\n  요약: lines.map(l => '- ' + l).join('\\n'),\n  감성,\n} }];\n"
+      },
+      "name": "요약 정리·감성 태그",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1400,
+        140
+      ],
+      "id": "요약 정리·감성 태그",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "resource": "databasePage",
+        "databaseId": {
+          "__rl": true,
+          "value": "<노션 DB ID - 가림>",
+          "mode": "id"
+        },
+        "title": "={{ $json.제목 }}",
+        "propertiesUi": {
+          "propertyValues": [
+            {
+              "key": "요약|rich_text",
+              "textContent": "={{ $json.요약 }}"
+            },
+            {
+              "key": "원문 링크|url",
+              "urlValue": "={{ $json.링크 }}"
+            },
+            {
+              "key": "발행일시|date",
+              "date": "={{ $json.발행일시 }}",
+              "timezone": "Asia/Seoul"
+            },
+            {
+              "key": "감성|select",
+              "selectValue": "={{ $json.감성 }}"
+            },
+            {
+              "key": "중복키|rich_text",
+              "textContent": "={{ $json.중복키 }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "name": "노션 DB 저장",
+      "type": "n8n-nodes-base.notion",
+      "typeVersion": 2.2,
+      "position": [
+        1640,
+        120
+      ],
+      "id": "노션 DB 저장",
+      "credentials": {
+        "notionApi": {
+          "id": "<자격증명 ID - 가림>",
+          "name": "노션 뉴스요약봇"
+        }
+      },
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {},
+      "name": "저장 완료",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1880,
+        100
+      ],
+      "id": "저장 완료"
+    },
+    {
+      "parameters": {},
+      "name": "스킵 (새 기사 없음·정상 종료)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1160,
+        380
+      ],
+      "id": "스킵 (새 기사 없음·정상 종료)"
+    },
+    {
+      "parameters": {
+        "jsCode": "// [6] 예외 처리: 어느 단계에서 왜 실패했는지 정리 (재시도 2회 후에도 실패한 경우)\nconst e = $input.first().json;\nconst 메시지 = e.error?.message || e.message || JSON.stringify(e).slice(0, 300);\nreturn [{ json: {\n  메시지: `[뉴스요약 실패] ${$now.setZone('Asia/Seoul').toFormat('yyyy-MM-dd HH:mm')} - ${메시지}`,\n} }];\n"
+      },
+      "name": "오류 내용 정리",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1640,
+        520
+      ],
+      "id": "오류 내용 정리"
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ $json.메시지 }}"
+      },
+      "name": "실패 기록 (실행 목록에 표시)",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1880,
+        520
+      ],
+      "id": "실패 기록 (실행 목록에 표시)"
+    }
+  ],
+  "connections": {
+    "매일 09시 실행": {
+      "main": [
+        [
+          {
+            "node": "기존 기사 조회",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "수동 실행 (시험용)": {
+      "main": [
+        [
+          {
+            "node": "기존 기사 조회",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "기존 기사 조회": {
+      "main": [
+        [
+          {
+            "node": "RSS 수집 (ZDNet Korea)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "오류 내용 정리",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "RSS 수집 (ZDNet Korea)": {
+      "main": [
+        [
+          {
+            "node": "주제 필터·1건 선택",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "오류 내용 정리",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "주제 필터·1건 선택": {
+      "main": [
+        [
+          {
+            "node": "새 기사 있음?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "새 기사 있음?": {
+      "main": [
+        [
+          {
+            "node": "AI 3줄 요약 (Gemini)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "스킵 (새 기사 없음·정상 종료)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI 3줄 요약 (Gemini)": {
+      "main": [
+        [
+          {
+            "node": "요약 정리·감성 태그",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "오류 내용 정리",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "요약 정리·감성 태그": {
+      "main": [
+        [
+          {
+            "node": "노션 DB 저장",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "오류 내용 정리",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "노션 DB 저장": {
+      "main": [
+        [
+          {
+            "node": "저장 완료",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "오류 내용 정리",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "오류 내용 정리": {
+      "main": [
+        [
+          {
+            "node": "실패 기록 (실행 목록에 표시)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Seoul",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "active": false,
+  "pinData": {}
+}
